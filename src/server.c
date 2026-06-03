@@ -22,10 +22,15 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/epoll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+
+#ifndef SO_BUSY_POLL
+#define SO_BUSY_POLL 46
+#endif
 
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -52,7 +57,10 @@ static void load_index(const char *path) {
     if (base == MAP_FAILED) { perror("mmap"); exit(1); }
     close(fd);
     madvise(base, st.st_size, MADV_WILLNEED);
-    madvise(base, st.st_size, MADV_RANDOM); /* access pattern is scattered */
+    madvise(base, st.st_size, MADV_RANDOM);   /* access pattern is scattered */
+#ifdef MADV_HUGEPAGE
+    madvise(base, st.st_size, MADV_HUGEPAGE); /* fewer TLB misses on the scan */
+#endif
 
     /* Prefault + lock the whole index into RAM so the request path never takes
        a page fault (the dominant source of p99 tail latency for an mmap index). */
@@ -445,15 +453,44 @@ static void build_responses(void) {
 /* ---------------- connection handling ---------------------------------- */
 
 #define RBUF_CAP 16384
-typedef struct {
+
+enum { K_TCP_LISTEN = 1, K_UDS_LISTEN, K_UDS_CTRL, K_CLIENT };
+
+typedef struct Conn {
+    int kind;
     int fd;
     int rlen;
-    char rbuf[RBUF_CAP];
     const char *wptr;
     int wlen, wsent;
+    struct Conn *next; /* freelist link */
+    char rbuf[RBUF_CAP];
 } Conn;
 
 static int g_epfd;
+static int g_busy_poll_us = 0;
+
+/* ---- connection pool (no malloc on the hot path) ---- */
+static Conn *g_free_list = NULL;
+static Conn *g_pool_block = NULL;
+
+static void pool_init(int cap) {
+    g_pool_block = calloc((size_t)cap, sizeof(Conn));
+    if (!g_pool_block) return;
+    for (int i = 0; i < cap; i++) {
+        g_pool_block[i].next = g_free_list;
+        g_free_list = &g_pool_block[i];
+    }
+}
+
+static Conn *conn_alloc(void) {
+    Conn *c = g_free_list;
+    if (c) { g_free_list = c->next; }
+    else   { c = calloc(1, sizeof(Conn)); }
+    if (!c) return NULL;
+    c->kind = K_CLIENT;
+    c->rlen = 0; c->wptr = NULL; c->wlen = 0; c->wsent = 0; c->next = NULL;
+    return c;
+}
 
 static void set_nonblock(int fd) {
     int fl = fcntl(fd, F_GETFL, 0);
@@ -463,7 +500,9 @@ static void set_nonblock(int fd) {
 static void close_conn(Conn *c) {
     epoll_ctl(g_epfd, EPOLL_CTL_DEL, c->fd, NULL);
     close(c->fd);
-    free(c);
+    /* return to pool if it came from the contiguous block, else free */
+    c->next = g_free_list;
+    g_free_list = c;
 }
 
 static void mod_events(Conn *c, uint32_t ev) {
@@ -575,19 +614,47 @@ static void on_readable(Conn *c) {
     }
 }
 
-int main(int argc, char **argv) {
-    signal(SIGPIPE, SIG_IGN);
+/* Configure a freshly obtained client socket and register it with epoll. */
+static void setup_client(int cfd) {
+    set_nonblock(cfd);
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef TCP_QUICKACK
+    setsockopt(cfd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+#endif
+    if (g_busy_poll_us > 0)
+        setsockopt(cfd, SOL_SOCKET, SO_BUSY_POLL, &g_busy_poll_us, sizeof(g_busy_poll_us));
+    Conn *c = conn_alloc();
+    if (!c) { close(cfd); return; }
+    c->kind = K_CLIENT;
+    c->fd = cfd;
+    struct epoll_event ce;
+    ce.events = EPOLLIN;
+    ce.data.ptr = c;
+    epoll_ctl(g_epfd, EPOLL_CTL_ADD, cfd, &ce);
+}
 
-    const char *index_path = (argc > 1) ? argv[1] : "/app/index.bin";
-    const char *port_s = getenv("PORT");
-    int port = port_s ? atoi(port_s) : 8080;
-    const char *np = getenv("NPROBE");
-    if (np) g_nprobe = atoi(np);
+/* Receive one fd passed via SCM_RIGHTS. Returns fd, -1 on EAGAIN/error, -2 closed. */
+static int recv_fd(int ctrl) {
+    char dummy;
+    struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
+    union { struct cmsghdr cm; char buf[CMSG_SPACE(sizeof(int))]; } u;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov; msg.msg_iovlen = 1;
+    msg.msg_control = u.buf; msg.msg_controllen = sizeof(u.buf);
+    ssize_t r = recvmsg(ctrl, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (r == 0) return -2;
+    if (r < 0) return -1;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (!c || c->cmsg_type != SCM_RIGHTS) return -1;
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+    return fd;
+}
 
-    load_index(index_path);
-    build_responses();
-
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+static int make_tcp_listener(int port) {
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     setsockopt(lfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
@@ -596,45 +663,106 @@ int main(int argc, char **argv) {
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = INADDR_ANY;
     addr.sin_port = htons(port);
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); return 1; }
-    if (listen(lfd, 1024) != 0) { perror("listen"); return 1; }
-    set_nonblock(lfd);
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { perror("bind"); exit(1); }
+    if (listen(lfd, 4096) != 0) { perror("listen"); exit(1); }
+    return lfd;
+}
 
-    g_epfd = epoll_create1(0);
+static int make_uds_listener(const char *path) {
+    unlink(path);
+    int lfd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+    if (bind(lfd, (struct sockaddr *)&a, sizeof(a)) != 0) { perror("bind uds"); exit(1); }
+    if (listen(lfd, 64) != 0) { perror("listen uds"); exit(1); }
+    return lfd;
+}
+
+static void epoll_add(int fd, int kind) {
+    Conn *c = calloc(1, sizeof(Conn)); /* listeners: one-time, lives forever */
+    c->kind = kind;
+    c->fd = fd;
     struct epoll_event ev;
     ev.events = EPOLLIN;
-    ev.data.ptr = NULL; /* NULL marks the listening socket */
-    epoll_ctl(g_epfd, EPOLL_CTL_ADD, lfd, &ev);
+    ev.data.ptr = c;
+    epoll_ctl(g_epfd, EPOLL_CTL_ADD, fd, &ev);
+}
 
-    fprintf(stderr, "[server] listening on :%d\n", port);
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+
+    const char *index_path = getenv("INDEX_PATH");
+    if (!index_path) index_path = (argc > 1) ? argv[1] : "/app/index.bin";
+    const char *np = getenv("NPROBE");
+    if (np) g_nprobe = atoi(np);
+    const char *bp = getenv("EPOLL_BUSY_POLL_US");
+    if (bp) g_busy_poll_us = atoi(bp);
+    int pool_cap = getenv("CONN_POOL_CAP") ? atoi(getenv("CONN_POOL_CAP")) : 1024;
+
+    load_index(index_path);
+    build_responses();
+    pool_init(pool_cap);
+
+    g_epfd = epoll_create1(0);
+
+    /* Transport: prefer Unix-socket FD handoff from the load balancer; fall
+       back to a plain TCP listener (useful for local testing without the LB). */
+    const char *uds = getenv("API_UDS_PATH");
+    if (uds && *uds) {
+        epoll_add(make_uds_listener(uds), K_UDS_LISTEN);
+        fprintf(stderr, "[server] uds handoff at %s nprobe=%d\n", uds, g_nprobe);
+    } else {
+        int port = getenv("PORT") ? atoi(getenv("PORT")) : 8080;
+        epoll_add(make_tcp_listener(port), K_TCP_LISTEN);
+        fprintf(stderr, "[server] tcp listening on :%d nprobe=%d\n", port, g_nprobe);
+    }
 
     struct epoll_event events[1024];
+    int idle_spins = 0;
     for (;;) {
-        int nfd = epoll_wait(g_epfd, events, 1024, -1);
+        int timeout = (g_busy_poll_us > 0 && idle_spins < 256) ? 0 : -1;
+        int nfd = epoll_wait(g_epfd, events, 1024, timeout);
         if (nfd < 0) { if (errno == EINTR) continue; break; }
+        if (nfd == 0) { idle_spins++; continue; }
+        idle_spins = 0;
+
         for (int i = 0; i < nfd; i++) {
-            if (events[i].data.ptr == NULL) {
-                for (;;) {
-                    int cfd = accept4(lfd, NULL, NULL, SOCK_NONBLOCK);
-                    if (cfd < 0) break;
-                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-                    Conn *c = calloc(1, sizeof(Conn));
-                    c->fd = cfd;
-                    struct epoll_event ce;
-                    ce.events = EPOLLIN;
-                    ce.data.ptr = c;
-                    epoll_ctl(g_epfd, EPOLL_CTL_ADD, cfd, &ce);
-                }
-                continue;
-            }
             Conn *c = (Conn *)events[i].data.ptr;
-            if (events[i].events & (EPOLLHUP | EPOLLERR)) { close_conn(c); continue; }
-            if (events[i].events & EPOLLOUT) {
-                if (conn_flush(c) < 0) { close_conn(c); continue; }
-                if (c->wlen == 0 && process_buffer(c) < 0) { close_conn(c); continue; }
-            }
-            if (events[i].events & EPOLLIN) {
-                on_readable(c);
+            switch (c->kind) {
+            case K_TCP_LISTEN:
+                for (;;) {
+                    int cfd = accept4(c->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (cfd < 0) break;
+                    setup_client(cfd);
+                }
+                break;
+            case K_UDS_LISTEN:
+                for (;;) {
+                    int afd = accept4(c->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (afd < 0) break;
+                    epoll_add(afd, K_UDS_CTRL);
+                }
+                break;
+            case K_UDS_CTRL:
+                for (;;) {
+                    int cfd = recv_fd(c->fd);
+                    if (cfd == -2) { close_conn(c); break; }
+                    if (cfd < 0) break; /* EAGAIN */
+                    setup_client(cfd);
+                }
+                break;
+            default: /* K_CLIENT */
+                if (events[i].events & (EPOLLHUP | EPOLLERR)) { close_conn(c); break; }
+                if (events[i].events & EPOLLOUT) {
+                    if (conn_flush(c) < 0) { close_conn(c); break; }
+                    if (c->wlen == 0 && process_buffer(c) < 0) { close_conn(c); break; }
+                }
+                if (events[i].events & EPOLLIN) {
+                    on_readable(c);
+                }
+                break;
             }
         }
     }

@@ -1,46 +1,80 @@
 services:
   api1:
     image: ${RINHA_IMAGE:-ghcr.io/ithalops/rinha-fraud-2026:latest}
+    platform: linux/amd64
+    cpuset: "0"
     environment:
-      - PORT=8080
-      - NPROBE=32
+      - INDEX_PATH=/app/index.bin
+      - NPROBE=24
+      - API_UDS_PATH=/sockets/api1.sock
+      - CONN_POOL_CAP=1024
+      - EPOLL_BUSY_POLL_US=50
+    volumes:
+      - sockets:/sockets
     ulimits:
       memlock: -1
     networks: [app]
     deploy:
       resources:
         limits:
-          cpus: "0.40"
-          memory: "150MB"
+          cpus: "0.35"
+          memory: "165MB"
 
   api2:
     image: ${RINHA_IMAGE:-ghcr.io/ithalops/rinha-fraud-2026:latest}
+    platform: linux/amd64
+    cpuset: "1"
+    network_mode: "none"
     environment:
-      - PORT=8080
-      - NPROBE=32
+      - INDEX_PATH=/app/index.bin
+      - NPROBE=24
+      - API_UDS_PATH=/sockets/api2.sock
+      - CONN_POOL_CAP=1024
+      - EPOLL_BUSY_POLL_US=50
+    volumes:
+      - sockets:/sockets
     ulimits:
       memlock: -1
-    networks: [app]
     deploy:
       resources:
         limits:
-          cpus: "0.40"
-          memory: "150MB"
+          cpus: "0.35"
+          memory: "165MB"
 
   lb:
-    image: nginx:1.27-alpine
-    depends_on: [api1, api2]
+    image: ${RINHA_IMAGE:-ghcr.io/ithalops/rinha-fraud-2026:latest}
+    platform: linux/amd64
+    entrypoint: ["/app/fdlb"]
+    cpuset: "2,3"
+    depends_on:
+      api1:
+        condition: service_started
+      api2:
+        condition: service_started
+    environment:
+      - LB_PORT=9999
+      - LB_BACKLOG=65535
+      - LB_ACCEPT_BATCH=128
+      - API_SOCKETS=/sockets/api1.sock,/sockets/api2.sock
     ports:
       - "9999:9999"
     volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - sockets:/sockets
     networks: [app]
     deploy:
       resources:
         limits:
-          cpus: "0.20"
-          memory: "32MB"
+          cpus: "0.30"
+          memory: "20MB"
 
 networks:
   app:
     driver: bridge
+
+volumes:
+  sockets:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=4m,mode=0777"

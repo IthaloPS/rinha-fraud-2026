@@ -16,7 +16,8 @@ COPY src/ ./src/
 
 # Compile (AVX2 targeted explicitly; the test machine is Haswell which has it).
 RUN gcc -O3 -mavx2 -mtune=generic -fopenmp -o preprocess src/preprocess.c -lz -lm && \
-    gcc -O3 -mavx2 -mtune=generic -o server src/server.c -lm
+    gcc -O3 -mavx2 -mtune=generic -o server src/server.c -lm && \
+    gcc -O3 -mtune=generic -o fdlb src/fdlb.c
 
 # Fetch the official reference dataset and build the IVF index.
 RUN curl -fsSL "$REFS_URL" -o references.json.gz && \
@@ -26,13 +27,11 @@ RUN curl -fsSL "$REFS_URL" -o references.json.gz && \
 
 # ---------- runtime stage ----------
 FROM debian:bookworm-slim AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=builder /build/server  /app/server
+COPY --from=builder /build/server   /app/server
+COPY --from=builder /build/fdlb     /app/fdlb
 COPY --from=builder /build/index.bin /app/index.bin
 
-ENV PORT=8080
+ENV INDEX_PATH=/app/index.bin
 ENV NPROBE=32
-EXPOSE 8080
-ENTRYPOINT ["/app/server", "/app/index.bin"]
+ENTRYPOINT ["/app/server"]
