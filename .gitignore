@@ -1,0 +1,10 @@
+*.o
+server
+preprocess
+bench
+bench_bin
+index.bin
+references.json.gz
+results.json
+*.log
+test/k6out*.txt
